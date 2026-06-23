@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+CONFIG_DIR = Path("/opt/reverse-proxy/conf")
+SITES_DIR = CONFIG_DIR / "sites.d"
+CADDYFILE = CONFIG_DIR / "Caddyfile"
+CADDY_CONTAINER = "caddy"
+
+DOMAIN_MARKER = "# rp-domain:"
+
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+SUBDOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Manage Caddy reverse-proxy routes."
+    )
+
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    init = commands.add_parser("init", help="initialize reverse-proxy config")
+    init.add_argument("domain", help="base domain to manage")
+    init.add_argument(
+        "--default",
+        "--default-subdomain",
+        dest="default_subdomain",
+        help="optional default subdomain label",
+    )
+    init.add_argument(
+        "--target",
+        "--default-target",
+        dest="default_target",
+        help="optional upstream port or target for the default route",
+    )
+    init.add_argument(
+        "--purge",
+        action="store_true",
+        help="delete all existing generated route files before initializing",
+    )
+    init.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite the default route if it already exists",
+    )
+
+    add = commands.add_parser("add", help="add a subdomain route")
+    add.add_argument("subdomain", help="subdomain label only")
+    add.add_argument(
+        "target",
+        help="upstream target, such as a port, host:port, or https://host:port",
+    )
+    add.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing route",
+    )
+
+    remove = commands.add_parser("remove", help="remove a subdomain route")
+    remove.add_argument("subdomain", help="subdomain label only")
+
+    show = commands.add_parser("show", help="show a route config")
+    show.add_argument("subdomain", help="subdomain label only")
+
+    commands.add_parser("list", help="list routes")
+    commands.add_parser("domain", help="show configured main domain")
+    commands.add_parser("validate", help="validate Caddy config")
+    commands.add_parser("reload", help="validate and reload Caddy")
+
+    args = parser.parse_args()
+
+    require_root()
+
+    try:
+        if args.command == "init":
+            init_config(
+                domain=args.domain,
+                default_subdomain=args.default_subdomain,
+                default_target=args.default_target,
+                purge=args.purge,
+                force=args.force,
+            )
+
+        elif args.command == "add":
+            add_route(
+                subdomain=args.subdomain,
+                target=args.target,
+                force=args.force,
+            )
+
+        elif args.command == "remove":
+            remove_route(args.subdomain)
+
+        elif args.command == "show":
+            show_route(args.subdomain)
+
+        elif args.command == "list":
+            list_routes()
+
+        elif args.command == "domain":
+            print(read_domain())
+
+        elif args.command == "validate":
+            validate_caddy()
+
+        elif args.command == "reload":
+            reload_caddy()
+
+    except subprocess.CalledProcessError as error:
+        fail(f"command failed with exit code {error.returncode}")
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        fail("run this command with sudo")
+
+
+def fail(message: str) -> None:
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def run(command: list[str]) -> None:
+    subprocess.run(command, check=True)
+
+
+def ensure_dirs() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    SITES_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def clean_domain(domain: str) -> str:
+    domain = domain.strip().lower().rstrip(".")
+
+    if not DOMAIN_RE.fullmatch(domain):
+        fail(f"invalid domain: {domain}")
+
+    return domain
+
+
+def clean_subdomain(subdomain: str) -> str:
+    subdomain = subdomain.strip().lower()
+
+    if "." in subdomain:
+        fail("use only the subdomain label, not a full hostname")
+
+    if not SUBDOMAIN_RE.fullmatch(subdomain):
+        fail(f"invalid subdomain: {subdomain}")
+
+    return subdomain
+
+
+def read_domain() -> str:
+    if not CADDYFILE.exists():
+        fail("not initialized; run: sudo rp init BASE_DOMAIN")
+
+    for line in CADDYFILE.read_text(encoding="utf-8").splitlines():
+        if line.startswith(DOMAIN_MARKER):
+            return clean_domain(line.removeprefix(DOMAIN_MARKER).strip())
+
+    fail(f"missing domain marker in {CADDYFILE}")
+
+
+def hostname(subdomain: str, domain: str | None = None) -> str:
+    if domain is None:
+        domain = read_domain()
+
+    return f"{subdomain}.{domain}"
+
+
+def route_path(subdomain: str) -> Path:
+    return SITES_DIR / f"{subdomain}.caddy"
+
+
+def clean_target(target: str) -> str:
+    target = target.strip()
+
+    if target.isdigit():
+        return f"http://localhost:{target}"
+
+    if "://" not in target:
+        target = f"http://{target}"
+
+    parsed = urlparse(target)
+
+    if parsed.scheme not in {"http", "https"}:
+        fail("target scheme must be http or https")
+
+    if not parsed.hostname:
+        fail(f"invalid target: {target}")
+
+    try:
+        port = parsed.port
+    except ValueError:
+        fail(f"invalid target port: {target}")
+
+    if port is None:
+        fail("target must include a port")
+
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        fail("target must not include a path, query, or fragment")
+
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def write_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        dir=path.parent,
+        delete=False,
+    ) as file:
+        file.write(content)
+        temp_path = Path(file.name)
+
+    temp_path.chmod(0o644)
+    temp_path.replace(path)
+
+
+def read_optional(path: Path) -> str | None:
+    if not path.exists():
+        return None
+
+    return path.read_text(encoding="utf-8")
+
+
+def restore_file(path: Path, previous_content: str | None) -> None:
+    if previous_content is None:
+        path.unlink(missing_ok=True)
+    else:
+        write_atomic(path, previous_content)
+
+
+def purge_routes() -> int:
+    count = 0
+
+    for path in SITES_DIR.glob("*.caddy"):
+        path.unlink()
+        count += 1
+
+    return count
+
+
+def init_config(
+    *,
+    domain: str,
+    default_subdomain: str | None,
+    default_target: str | None,
+    purge: bool,
+    force: bool,
+) -> None:
+    ensure_dirs()
+
+    domain = clean_domain(domain)
+
+    if default_target and not default_subdomain:
+        fail("--target requires --default")
+
+    if purge:
+        count = purge_routes()
+        print(f"purged {count} route file(s)")
+
+    content = f"""\
+{DOMAIN_MARKER} {domain}
+
+(common) {{
+    encode zstd gzip
+
+    header {{
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+    }}
+}}
+
+import sites.d/*.caddy
+"""
+
+    write_atomic(CADDYFILE, content)
+
+    print(f"initialized domain: {domain}")
+    print(f"wrote {CADDYFILE}")
+
+    if default_subdomain:
+        create_default_route(
+            subdomain=default_subdomain,
+            target=default_target,
+            domain=domain,
+            purge=purge,
+            force=force,
+        )
+
+    if caddy_is_running():
+        reload_caddy()
+    else:
+        print("Caddy container is not running; start it or run: sudo rp reload")
+
+
+def create_default_route(
+    *,
+    subdomain: str,
+    target: str | None,
+    domain: str,
+    purge: bool,
+    force: bool,
+) -> None:
+    subdomain = clean_subdomain(subdomain)
+    target = clean_target(target) if target else None
+    path = route_path(subdomain)
+
+    if path.exists() and not purge and not force:
+        fail(
+            f"default route already exists: {subdomain}; "
+            f"use --force to overwrite it or --purge to reset all routes"
+        )
+
+    write_atomic(
+        path,
+        render_route(
+            host=hostname(subdomain, domain),
+            target=target,
+        ),
+    )
+
+    if target:
+        print(f"created default route: https://{hostname(subdomain, domain)} -> {target}")
+    else:
+        print(f"created default status route: https://{hostname(subdomain, domain)}")
+
+
+def render_route(host: str, target: str | None) -> str:
+    if target is None:
+        return f"""\
+{host} {{
+    import common
+    respond "Caddy reverse proxy is running" 200
+}}
+"""
+
+    return f"""\
+{host} {{
+    import common
+    reverse_proxy {target}
+}}
+"""
+
+
+def add_route(*, subdomain: str, target: str, force: bool) -> None:
+    ensure_dirs()
+
+    subdomain = clean_subdomain(subdomain)
+    target = clean_target(target)
+    path = route_path(subdomain)
+
+    if path.exists() and not force:
+        fail(f"route already exists: {subdomain}; use --force to overwrite")
+
+    previous_content = read_optional(path)
+
+    try:
+        write_atomic(
+            path,
+            render_route(
+                host=hostname(subdomain),
+                target=target,
+            ),
+        )
+        reload_caddy()
+
+    except Exception:
+        restore_file(path, previous_content)
+        fail("Caddy rejected the config; route was rolled back")
+
+    print(f"added https://{hostname(subdomain)} -> {target}")
+
+
+def remove_route(subdomain: str) -> None:
+    ensure_dirs()
+
+    subdomain = clean_subdomain(subdomain)
+    path = route_path(subdomain)
+
+    if not path.exists():
+        fail(f"route does not exist: {subdomain}")
+
+    previous_content = read_optional(path)
+
+    try:
+        path.unlink()
+        reload_caddy()
+
+    except Exception:
+        restore_file(path, previous_content)
+        fail("Caddy rejected the config; route was restored")
+
+    print(f"removed https://{hostname(subdomain)}")
+
+
+def show_route(subdomain: str) -> None:
+    subdomain = clean_subdomain(subdomain)
+    path = route_path(subdomain)
+
+    if not path.exists():
+        fail(f"route does not exist: {subdomain}")
+
+    print(path.read_text(encoding="utf-8"), end="")
+
+
+def list_routes() -> None:
+    ensure_dirs()
+
+    routes = sorted(SITES_DIR.glob("*.caddy"))
+
+    if not routes:
+        print("no routes configured")
+        return
+
+    for route in routes:
+        subdomain = route.name.removesuffix(".caddy")
+        print(hostname(subdomain))
+
+
+def caddy_is_running() -> bool:
+    result = subprocess.run(
+        [
+            "podman",
+            "inspect",
+            "--format",
+            "{{.State.Running}}",
+            CADDY_CONTAINER,
+        ],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    return result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def validate_caddy() -> None:
+    run([
+        "podman",
+        "exec",
+        CADDY_CONTAINER,
+        "caddy",
+        "validate",
+        "--config",
+        "/etc/caddy/Caddyfile",
+    ])
+
+
+def reload_caddy() -> None:
+    validate_caddy()
+
+    run([
+        "podman",
+        "exec",
+        "-w",
+        "/etc/caddy",
+        CADDY_CONTAINER,
+        "caddy",
+        "reload",
+    ])
+
+
+if __name__ == "__main__":
+    main()
